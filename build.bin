@@ -1,0 +1,334 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Create project files
+        run: |
+          mkdir -p proj/app/src/main/java/ru/tdatachecker
+          cd proj
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "TDataChecker"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "ru.tdatachecker"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "ru.tdatachecker"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.documentfile:documentfile:1.0.1")
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar"
+                  android:label="TData Checker"
+                  android:allowBackup="false">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/ru/tdatachecker/MainActivity.kt <<'EOF'
+          package ru.tdatachecker
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.graphics.Typeface
+          import android.net.Uri
+          import android.os.Bundle
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.documentfile.provider.DocumentFile
+          import org.json.JSONArray
+          import org.json.JSONObject
+
+          class MainActivity : Activity() {
+              private val pickCode = 41
+              private val saveCode = 42
+              private lateinit var list: LinearLayout
+              private val prefs by lazy { getSharedPreferences("tdatas", MODE_PRIVATE) }
+              private val items = mutableListOf<Pair<String, Uri>>()
+              private val results = mutableMapOf<String, String>()
+              private var pendingReport: String = ""
+
+              private val hex16 = Regex("^[0-9A-Fa-f]{16}$")
+              private val hex16s = Regex("^[0-9A-Fa-f]{16}s$")
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  loadItems()
+                  buildUi()
+                  render()
+              }
+
+              private fun lp() = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = 10 }
+
+              private fun buildUi() {
+                  val scroll = ScrollView(this)
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(36, 120, 36, 60)
+                  }
+                  scroll.addView(root)
+                  setContentView(scroll)
+
+                  root.addView(TextView(this).apply {
+                      text = "TData Checker"
+                      textSize = 27f
+                      setTypeface(null, Typeface.BOLD)
+                  })
+                  root.addView(TextView(this).apply {
+                      text = "Локальная проверка структуры папок Telegram Desktop. Работает офлайн."
+                      textSize = 14f
+                      setPadding(0, 6, 0, 22)
+                  })
+                  root.addView(Button(this).apply {
+                      text = "＋ Добавить папку TData"
+                      setOnClickListener {
+                          val i = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                          i.addFlags(
+                              Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                              Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                          )
+                          startActivityForResult(i, pickCode)
+                      }
+                  }, lp())
+                  root.addView(Button(this).apply {
+                      text = "Проверить все добавленные"
+                      setOnClickListener { checkAll(); render() }
+                  }, lp())
+                  root.addView(Button(this).apply {
+                      text = "Экспорт отчёта TXT"
+                      setOnClickListener { exportReport() }
+                  }, lp())
+                  root.addView(TextView(this).apply {
+                      text = "Список папок"
+                      textSize = 20f
+                      setTypeface(null, Typeface.BOLD)
+                      setPadding(0, 24, 0, 8)
+                  })
+                  list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  root.addView(list)
+                  root.addView(TextView(this).apply {
+                      text = "\nВажно: приложение проверяет только наличие и целостность структуры файлов. Оно не входит в Telegram, не проверяет, жива ли сессия, и ничего не отправляет в сеть."
+                      textSize = 13f
+                  })
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (resultCode != RESULT_OK) return
+                  val d = data ?: return
+                  val uri = d.data ?: return
+                  if (requestCode == saveCode) {
+                      try {
+                          contentResolver.openOutputStream(uri)?.use {
+                              it.write(pendingReport.toByteArray(Charsets.UTF_8))
+                          }
+                          Toast.makeText(this, "Отчёт сохранён", Toast.LENGTH_SHORT).show()
+                      } catch (e: Exception) {
+                          Toast.makeText(this, "Не удалось сохранить отчёт", Toast.LENGTH_SHORT).show()
+                      }
+                      return
+                  }
+                  if (requestCode == pickCode) {
+                      try {
+                          contentResolver.takePersistableUriPermission(
+                              uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                          )
+                      } catch (e: Exception) { }
+                      val name = DocumentFile.fromTreeUri(this, uri)?.name ?: "TData"
+                      if (items.none { it.second == uri }) {
+                          items.add(name to uri)
+                          saveItems()
+                          render()
+                      } else {
+                          Toast.makeText(this, "Эта папка уже добавлена", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+              }
+
+              private fun loadItems() {
+                  val arr = try { JSONArray(prefs.getString("items", "[]")) } catch (e: Exception) { JSONArray() }
+                  for (i in 0 until arr.length()) {
+                      val o = arr.optJSONObject(i) ?: continue
+                      items.add(o.optString("name") to Uri.parse(o.optString("uri")))
+                  }
+              }
+
+              private fun saveItems() {
+                  val arr = JSONArray()
+                  items.forEach { (name, uri) ->
+                      arr.put(JSONObject().put("name", name).put("uri", uri.toString()))
+                  }
+                  prefs.edit().putString("items", arr.toString()).apply()
+              }
+
+              private fun checkAll() {
+                  results.clear()
+                  items.forEach { (_, uri) -> results[uri.toString()] = inspect(uri) }
+                  Toast.makeText(this, "Проверка завершена", Toast.LENGTH_SHORT).show()
+              }
+
+              private fun inspect(uri: Uri): String {
+                  val dir = try { DocumentFile.fromTreeUri(this, uri) } catch (e: Exception) { null }
+                  if (dir == null || !dir.canRead()) return "❌ НЕДОСТУПНА (папка удалена или нет доступа)"
+                  val top = try { dir.listFiles() } catch (e: Exception) { return "❌ ОШИБКА ЧТЕНИЯ" }
+                  if (top.isEmpty()) return "❌ ПУСТАЯ ПАПКА"
+
+                  // Если выбрана папка, внутри которой лежит tdata, берём её
+                  val inner = top.firstOrNull { it.isDirectory && it.name.equals("tdata", true) }
+                  val base: Array<DocumentFile> = if (inner != null) inner.listFiles() else top
+
+                  val hasKey = base.any { it.isFile && it.name == "key_datas" }
+                  val hasMap = base.any { it.isFile && hex16s.matches(it.name ?: "") }
+                  val dataDirs = base.count { it.isDirectory && hex16.matches(it.name ?: "") }
+
+                  var files = 0
+                  var folders = 0
+                  var empty = 0
+                  var visited = 0
+                  val queue = ArrayDeque<DocumentFile>()
+                  queue.addAll(base)
+                  while (queue.isNotEmpty() && visited < 5000) {
+                      val f = queue.removeFirst()
+                      visited++
+                      if (f.isDirectory) {
+                          folders++
+                          try { queue.addAll(f.listFiles()) } catch (e: Exception) { }
+                      } else {
+                          files++
+                          if (f.length() == 0L) empty++
+                      }
+                  }
+
+                  val problems = mutableListOf<String>()
+                  if (!hasKey) problems.add("нет файла key_datas")
+                  if (!hasMap) problems.add("нет файла карты (16 символов + «s»)")
+                  if (dataDirs == 0) problems.add("нет папки аккаунта (16 символов)")
+                  if (files == 0) problems.add("нет файлов")
+                  if (empty > 0) problems.add("пустых файлов: $empty")
+                  if (visited >= 5000) problems.add("слишком большая структура, проверена часть")
+
+                  val stats = "файлов: $files · папок: $folders"
+                  return if (problems.isEmpty()) {
+                      "✅ Структура в порядке · $stats"
+                  } else {
+                      "⚠️ Есть замечания: " + problems.joinToString("; ") + " · $stats"
+                  }
+              }
+
+              private fun render() {
+                  list.removeAllViews()
+                  if (items.isEmpty()) {
+                      list.addView(TextView(this).apply { text = "Пока ничего не добавлено."; textSize = 15f })
+                      return
+                  }
+                  items.toList().forEach { pair ->
+                      val name = pair.first
+                      val uri = pair.second
+                      val card = LinearLayout(this).apply {
+                          orientation = LinearLayout.VERTICAL
+                          setPadding(18, 14, 18, 14)
+                          setBackgroundColor(0xFFF0F2F5.toInt())
+                      }
+                      card.addView(TextView(this).apply {
+                          text = name
+                          textSize = 17f
+                          setTypeface(null, Typeface.BOLD)
+                      })
+                      card.addView(TextView(this).apply {
+                          text = results[uri.toString()] ?: "ЕЩЁ НЕ ПРОВЕРЯЛАСЬ"
+                          textSize = 13f
+                          setPadding(0, 6, 0, 8)
+                      })
+                      card.addView(Button(this).apply {
+                          text = "Убрать из списка"
+                          setOnClickListener {
+                              items.remove(pair)
+                              results.remove(uri.toString())
+                              saveItems()
+                              render()
+                          }
+                      })
+                      val p = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = 12 }
+                      list.addView(card, p)
+                  }
+              }
+
+              private fun exportReport() {
+                  pendingReport = buildString {
+                      append("TData Checker — отчёт\n")
+                      append("Проверка структуры файлов, не статуса Telegram-сессии.\n\n")
+                      items.forEach { (name, uri) ->
+                          append(name).append(" — ")
+                          append(results[uri.toString()] ?: "НЕ ПРОВЕРЯЛАСЬ").append("\n")
+                      }
+                  }
+                  val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                      addCategory(Intent.CATEGORY_OPENABLE)
+                      type = "text/plain"
+                      putExtra(Intent.EXTRA_TITLE, "tdata_report.txt")
+                  }
+                  startActivityForResult(intent, saveCode)
+              }
+          }
+          EOF
+      - name: Build
+        working-directory: proj
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TDataChecker-apk
+          path: proj/app/build/outputs/apk/debug/*.apk
